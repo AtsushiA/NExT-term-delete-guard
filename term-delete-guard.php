@@ -155,19 +155,26 @@ class Term_Delete_Guard {
 	public function ajax_check_term_posts() {
 		check_ajax_referer( 'term_delete_guard_nonce', 'nonce' );
 
-		if ( ! current_user_can( 'manage_categories' ) ) {
-			wp_send_json_error( array( 'message' => __( '権限がありません。', 'term-delete-guard' ) ) );
-		}
-
 		$term_id  = isset( $_POST['term_id'] ) ? intval( $_POST['term_id'] ) : 0;
-		$taxonomy = isset( $_POST['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_POST['taxonomy'] ) ) : '';
+		$taxonomy = isset( $_POST['taxonomy'] ) ? sanitize_key( wp_unslash( $_POST['taxonomy'] ) ) : '';
+		$tax      = $taxonomy ? get_taxonomy( $taxonomy ) : false;
 
-		if ( ! $term_id || ! $taxonomy ) {
+		if ( ! $term_id || ! $tax ) {
 			wp_send_json_error( array( 'message' => __( '無効なリクエストです。', 'term-delete-guard' ) ) );
 		}
 
-		$term      = get_term( $term_id, $taxonomy );
-		$term_name = $term && ! is_wp_error( $term ) ? $term->name : '';
+		// 固定の manage_categories ではなく、対象タクソノミー自身の削除権限で判定する.
+		if ( ! current_user_can( $tax->cap->delete_terms ) ) {
+			wp_send_json_error( array( 'message' => __( '権限がありません。', 'term-delete-guard' ) ) );
+		}
+
+		$term = get_term( $term_id, $taxonomy );
+
+		if ( ! $term || is_wp_error( $term ) ) {
+			wp_send_json_error( array( 'message' => __( '無効なリクエストです。', 'term-delete-guard' ) ) );
+		}
+
+		$term_name = $term->name;
 
 		$count = $this->get_term_post_count( $term_id, $taxonomy );
 
