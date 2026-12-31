@@ -26,7 +26,8 @@ class Term_Delete_Guard {
 	 */
 	public function __construct() {
 		add_action( 'admin_enqueue_scripts', array( $this, 'enqueue_scripts' ) );
-		add_filter( 'pre_delete_term', array( $this, 'prevent_term_deletion' ), 10, 2 );
+		// pre_delete_term はフィルターではなくアクション（引数: ターム ID, タクソノミー）.
+		add_action( 'pre_delete_term', array( $this, 'prevent_term_deletion' ), 10, 2 );
 		add_action( 'wp_ajax_check_term_posts', array( $this, 'ajax_check_term_posts' ) );
 		add_action( 'admin_notices', array( $this, 'display_error_notice' ) );
 		// 削除リクエストを早期にインターセプトする.
@@ -66,35 +67,59 @@ class Term_Delete_Guard {
 	}
 
 	/**
-	 * タームの削除を防止する（サーバーサイド）.
+	 * タームの削除を防止する（サーバーサイドの最終防御）.
 	 *
-	 * @param bool|null $delete  削除するかどうか.
-	 * @param int       $term_id タームID.
-	 * @return bool|null|WP_Error 削除を許可する場合は $delete、防止する場合は WP_Error.
+	 * 管理画面の一括削除、REST API、XML-RPC など、画面側のチェックを
+	 * 経由しない削除経路でも、紐づく記事があるタームの削除を止める.
+	 * pre_delete_term は戻り値を使わないアクションのため、wp_die() で中断する.
+	 * WP-CLI からの意図的な削除は対象外とする.
+	 *
+	 * @param int    $term_id  タームID.
+	 * @param string $taxonomy タクソノミー名.
 	 */
-	public function prevent_term_deletion( $delete, $term_id ) {
-		$term = get_term( $term_id );
+	public function prevent_term_deletion( $term_id, $taxonomy ) {
+		if ( defined( 'WP_CLI' ) && WP_CLI ) {
+			return;
+		}
+
+		$term = get_term( (int) $term_id, $taxonomy );
 
 		if ( is_wp_error( $term ) || ! $term ) {
-			return $delete;
+			return;
 		}
 
 		// タームに紐づく投稿数を取得する.
-		$count = $this->get_term_post_count( $term_id, $term->taxonomy );
+		$count = $this->get_term_post_count( $term->term_id, $term->taxonomy );
 
 		if ( $count > 0 ) {
-			$error_message = sprintf(
-				// translators: 1: タームの名前, 2: 紐づく記事数.
-				__( '「%1$s」には %2$d 件の記事が紐づいているため削除できません。', 'term-delete-guard' ),
-				$term->name,
-				$count
+			$error_message = $this->get_error_message( $term->name, $count );
+
+			wp_die(
+				// phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- メッセージは esc_html() 済み.
+				new WP_Error( 'term_has_posts', esc_html( $error_message ) ),
+				esc_html__( 'タームを削除できません', 'term-delete-guard' ),
+				array(
+					'response'  => 409,
+					'back_link' => true,
+				)
 			);
-			set_transient( 'term_delete_guard_error_' . get_current_user_id(), $error_message, 30 );
-
-			return new WP_Error( 'term_has_posts', $error_message );
 		}
+	}
 
-		return $delete;
+	/**
+	 * 削除できない理由のメッセージを組み立てる.
+	 *
+	 * @param string $term_name タームの名前.
+	 * @param int    $count     紐づく記事数.
+	 * @return string メッセージ.
+	 */
+	private function get_error_message( $term_name, $count ) {
+		return sprintf(
+			// translators: 1: タームの名前, 2: 紐づく記事数.
+			__( '「%1$s」には %2$d 件の記事が紐づいているため削除できません。', 'term-delete-guard' ),
+			$term_name,
+			$count
+		);
 	}
 
 	/**
@@ -130,19 +155,26 @@ class Term_Delete_Guard {
 	public function ajax_check_term_posts() {
 		check_ajax_referer( 'term_delete_guard_nonce', 'nonce' );
 
-		if ( ! current_user_can( 'manage_categories' ) ) {
-			wp_send_json_error( array( 'message' => __( '権限がありません。', 'term-delete-guard' ) ) );
-		}
-
 		$term_id  = isset( $_POST['term_id'] ) ? intval( $_POST['term_id'] ) : 0;
-		$taxonomy = isset( $_POST['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_POST['taxonomy'] ) ) : '';
+		$taxonomy = isset( $_POST['taxonomy'] ) ? sanitize_key( wp_unslash( $_POST['taxonomy'] ) ) : '';
+		$tax      = $taxonomy ? get_taxonomy( $taxonomy ) : false;
 
-		if ( ! $term_id || ! $taxonomy ) {
+		if ( ! $term_id || ! $tax ) {
 			wp_send_json_error( array( 'message' => __( '無効なリクエストです。', 'term-delete-guard' ) ) );
 		}
 
-		$term      = get_term( $term_id, $taxonomy );
-		$term_name = $term && ! is_wp_error( $term ) ? $term->name : '';
+		// 固定の manage_categories ではなく、対象タクソノミー自身の削除権限で判定する.
+		if ( ! current_user_can( $tax->cap->delete_terms ) ) {
+			wp_send_json_error( array( 'message' => __( '権限がありません。', 'term-delete-guard' ) ) );
+		}
+
+		$term = get_term( $term_id, $taxonomy );
+
+		if ( ! $term || is_wp_error( $term ) ) {
+			wp_send_json_error( array( 'message' => __( '無効なリクエストです。', 'term-delete-guard' ) ) );
+		}
+
+		$term_name = $term->name;
 
 		$count = $this->get_term_post_count( $term_id, $taxonomy );
 
@@ -172,51 +204,55 @@ class Term_Delete_Guard {
 	}
 
 	/**
-	 * 削除リクエストをインターセプトする（通常のフォーム送信）.
+	 * 削除リクエストをインターセプトする（通常のフォーム送信・一括削除）.
 	 */
 	public function intercept_delete_request() {
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce は下で個別に検証する.
-		$action = isset( $_REQUEST['action'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['action'] ) ) : '';
+		$action = isset( $_REQUEST['action'] ) ? sanitize_key( wp_unslash( $_REQUEST['action'] ) ) : '';
 
 		if ( 'delete' !== $action ) {
 			return;
 		}
 
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce は下で個別に検証する.
+		$taxonomy = isset( $_REQUEST['taxonomy'] ) ? sanitize_key( wp_unslash( $_REQUEST['taxonomy'] ) ) : 'post_tag';
+
+		// 一括削除（WP_Terms_List_Table::current_action() が bulk-delete と判定する形式）.
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce は直後の check_admin_referer で検証する.
-		$tag_id = isset( $_REQUEST['tag_ID'] ) ? intval( $_REQUEST['tag_ID'] ) : 0;
+		if ( isset( $_REQUEST['delete_tags'] ) ) {
+			check_admin_referer( 'bulk-tags' );
 
-		// WordPressの組み込みnonce検証を実行する.
-		check_admin_referer( 'delete-tag_' . $tag_id );
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce は check_admin_referer で検証済み.
+			$term_ids = array_filter( array_map( 'intval', (array) wp_unslash( $_REQUEST['delete_tags'] ) ) );
+		} else {
+			// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce は直後の check_admin_referer で検証する.
+			$tag_id = isset( $_REQUEST['tag_ID'] ) ? intval( $_REQUEST['tag_ID'] ) : 0;
 
-		$term_id = $tag_id;
-		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce は check_admin_referer で検証済み.
-		$taxonomy = isset( $_REQUEST['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_REQUEST['taxonomy'] ) ) : 'post_tag';
+			// WordPressの組み込みnonce検証を実行する.
+			check_admin_referer( 'delete-tag_' . $tag_id );
 
-		if ( ! $term_id ) {
+			$term_ids = $tag_id ? array( $tag_id ) : array();
+		}
+
+		if ( ! $term_ids || ! taxonomy_exists( $taxonomy ) ) {
 			return;
 		}
 
-		$count = $this->get_term_post_count( $term_id, $taxonomy );
+		$messages = array();
+		foreach ( $term_ids as $term_id ) {
+			$count = $this->get_term_post_count( $term_id, $taxonomy );
 
-		if ( $count > 0 ) {
-			$term      = get_term( $term_id, $taxonomy );
-			$term_name = $term ? $term->name : 'ID: ' . $term_id;
-
-			$error_message = sprintf(
-				// translators: 1: タームの名前, 2: 紐づく記事数.
-				__( '「%1$s」には %2$d 件の記事が紐づいているため削除できません。', 'term-delete-guard' ),
-				$term_name,
-				$count
-			);
-
-			set_transient( 'term_delete_guard_error_' . get_current_user_id(), $error_message, 30 );
-
-			$redirect_url = admin_url( 'edit-tags.php?taxonomy=' . $taxonomy );
-			if ( 'category' === $taxonomy ) {
-				$redirect_url = admin_url( 'edit-tags.php?taxonomy=category' );
+			if ( $count > 0 ) {
+				$term       = get_term( $term_id, $taxonomy );
+				$term_name  = ( $term && ! is_wp_error( $term ) ) ? $term->name : 'ID: ' . $term_id;
+				$messages[] = $this->get_error_message( $term_name, $count );
 			}
+		}
 
-			wp_safe_redirect( $redirect_url );
+		if ( $messages ) {
+			set_transient( 'term_delete_guard_error_' . get_current_user_id(), implode( ' ', $messages ), 30 );
+
+			wp_safe_redirect( add_query_arg( 'taxonomy', $taxonomy, admin_url( 'edit-tags.php' ) ) );
 			exit;
 		}
 	}
@@ -233,7 +269,7 @@ class Term_Delete_Guard {
 
 		$term_id = $tag_id;
 		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- nonce は check_ajax_referer で検証済み.
-		$taxonomy = isset( $_POST['taxonomy'] ) ? sanitize_text_field( wp_unslash( $_POST['taxonomy'] ) ) : 'post_tag';
+		$taxonomy = isset( $_POST['taxonomy'] ) ? sanitize_key( wp_unslash( $_POST['taxonomy'] ) ) : 'post_tag';
 
 		if ( ! $term_id ) {
 			return;
@@ -243,16 +279,9 @@ class Term_Delete_Guard {
 
 		if ( $count > 0 ) {
 			$term      = get_term( $term_id, $taxonomy );
-			$term_name = $term ? $term->name : 'ID: ' . $term_id;
+			$term_name = ( $term && ! is_wp_error( $term ) ) ? $term->name : 'ID: ' . $term_id;
 
-			$error_message = sprintf(
-				// translators: 1: タームの名前, 2: 紐づく記事数.
-				__( '「%1$s」には %2$d 件の記事が紐づいているため削除できません。', 'term-delete-guard' ),
-				$term_name,
-				$count
-			);
-
-			wp_die( esc_html( $error_message ) );
+			wp_die( esc_html( $this->get_error_message( $term_name, $count ) ) );
 		}
 	}
 }
