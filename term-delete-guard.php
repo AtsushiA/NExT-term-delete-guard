@@ -2,7 +2,7 @@
 /**
  * Plugin Name: NExT Term Delete Guard
  * Description: カテゴリー、タグ、タクソノミーに紐づく記事がある場合、削除を防止します。
- * Version: 1.0.0
+ * Version: 1.0.1
  * Author: NExT-Season
  * Author URI: https://next-season.net
  * License: GPL v2 or later
@@ -50,7 +50,7 @@ class Term_Delete_Guard {
 			'term-delete-guard',
 			plugin_dir_url( __FILE__ ) . 'assets/js/term-delete-guard.js',
 			array( 'jquery' ),
-			'1.0.0',
+			'1.0.1',
 			true
 		);
 
