@@ -1,6 +1,6 @@
 {
   "name": "next-term-delete-guard",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "カテゴリー、タグ、タクソノミーに紐づく記事がある場合、削除を防止するWordPressプラグイン",
   "private": true,
   "scripts": {
